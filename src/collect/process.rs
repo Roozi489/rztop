@@ -1045,8 +1045,18 @@ mod tests {
             .expect("spawning a suspended child must succeed");
         let pid = child.id();
 
-        let suspended = scan_system_processes().suspended;
-        let found = suspended.contains(&pid);
+        // A just-created thread can take a moment to show as parked, so
+        // poll briefly instead of trusting the first scan.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let found = loop {
+            if scan_system_processes().suspended.contains(&pid) {
+                break true;
+            }
+            if std::time::Instant::now() > deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
 
         // Terminate before asserting so a failure cannot leak the
         // suspended child, which would never exit on its own.

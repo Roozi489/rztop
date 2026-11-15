@@ -1458,6 +1458,19 @@ fn mem_panel(ui: &mut Ui, look: &Look, mem: &MemInfo) -> f32 {
             &look.mem_cache,
         );
     }
+    // Kernel pools, paged and nonpaged together, out of all RAM. Steady
+    // growth here is the usual sign of a leaking driver.
+    let kernel = s.kernel_paged.saturating_add(s.kernel_nonpaged);
+    if kernel > 0 {
+        meter_row(
+            ui,
+            look,
+            "Kernel",
+            pct_of(kernel, total),
+            &look.bytes(kernel),
+            &look.fill,
+        );
+    }
     let commit = if s.commit_limit > 0 {
         look.pair(s.commit_used, s.commit_limit)
     } else {

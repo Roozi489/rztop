@@ -1,3 +1,4 @@
+// Modified for rztop on 2026-11-15: kernel pool sizes.
 // Modified for rztop on 2026-11-08: compressed memory replaces the system cache.
 // Modified for rztop on 2026-11-03: permission status, I/O ranking and pagefile clarity.
 use crate::domain::memory::MemInfo;
@@ -59,7 +60,8 @@ impl MemCollector {
             }
         }
 
-        // GetPerformanceInfo reports commit in pages.
+        // GetPerformanceInfo reports commit and the kernel pools in pages;
+        // it needs no elevation.
         use windows::Win32::System::ProcessStatus::*;
 
         let mut perf = PERFORMANCE_INFORMATION {
@@ -75,6 +77,10 @@ impl MemCollector {
                     (perf.CommitTotal as u64).saturating_mul(perf.PageSize as u64);
                 self.info.stats.commit_limit =
                     (perf.CommitLimit as u64).saturating_mul(perf.PageSize as u64);
+                self.info.stats.kernel_paged =
+                    (perf.KernelPaged as u64).saturating_mul(perf.PageSize as u64);
+                self.info.stats.kernel_nonpaged =
+                    (perf.KernelNonpaged as u64).saturating_mul(perf.PageSize as u64);
                 push_pct(
                     &mut self.info.percent.commit,
                     self.info.stats.commit_used,
