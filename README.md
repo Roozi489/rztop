@@ -134,7 +134,8 @@ proc_history_min = 15          # minutes of per-process history; 0 = only open w
 ### Notes on the data
 
 - **Process memory** is private committed bytes (Commit); RAM is the working set.
-- **Process GPU** is the busiest engine per process across GPUs; VRAM is dedicated memory summed across adapters.
+- **AMD GPU utilization** uses the busiest Windows GPU engine for the selected adapter, with AMD's driver reading as a fallback. The engine total includes all processes using that engine.
+- **Process GPU** is the busiest engine per process across GPUs. VRAM is dedicated memory summed across adapters.
 - **Process I/O** is general Windows I/O (file, network, devices), not only disk throughput. A rate needs two samples of the same process.
 - **Swap** comes from `EnumPageFilesW`. `swap_max_mib` only changes the display scale, never Windows paging settings.
 - **Ping** probes `1.1.1.1` once per refresh with a one-second timeout. Set the `RTOP_PING_TARGET` environment variable to another IPv4 address to change it.

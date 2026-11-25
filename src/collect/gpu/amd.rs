@@ -3,7 +3,7 @@ use crate::collect::counters::percent_u64;
 use crate::collect::win::OwnedLibrary;
 use std::ffi::c_void;
 
-use super::{clamp_percent, power_percent, push_history};
+use super::{power_percent, push_history, windows_usage};
 
 const ADL_OK: i32 = 0;
 const ADL_MAX_PATH: usize = 256;
@@ -318,6 +318,7 @@ impl Drop for AdlSession {
 /// `(session.context, device.adapter_index, …)`.
 pub(super) struct DeviceState {
     pub(super) adapter_index: i32,
+    pub(super) windows_luid: Option<(u32, u32)>,
     power: PowerReferences,
 }
 
@@ -331,6 +332,7 @@ pub(super) fn collect(
     dev: &DeviceState,
     info: &mut crate::domain::gpu::GpuInfo,
     status: &mut CollectStatus,
+    windows_usage: Option<i64>,
 ) {
     let adl = &session.adl;
     let ctx = session.context;
@@ -342,14 +344,19 @@ pub(super) fn collect(
     // adapter index recorded during discovery; pmlog is a valid
     // pointer to a zeroed output struct.
     let ret = unsafe { (adl.query_pmlog_data_get)(ctx, idx, &mut pmlog) };
-    if ret == ADL_OK {
-        if let Some(pct) = pmlog.get(SENSOR_ACTIVITY_GFX) {
-            push_history(
-                &mut info.gpu_percent.utilization,
-                clamp_percent(pct.max(0) as u32),
-            );
-        }
+    let driver_usage = (ret == ADL_OK)
+        .then(|| pmlog.get(SENSOR_ACTIVITY_GFX))
+        .flatten()
+        .filter(|pct| (0..=100).contains(pct))
+        .map(i64::from);
+    if let Some(pct) = windows_usage.or(driver_usage) {
+        push_history(&mut info.gpu_percent.utilization, pct);
+    } else {
+        // The renderer reads the last point as the current value.
+        info.gpu_percent.utilization.clear();
+    }
 
+    if ret == ADL_OK {
         if let Some(mhz) = pmlog.get(SENSOR_CLK_GFXCLK) {
             info.gpu_clock_speed = mhz.max(0) as u32;
         }
@@ -427,6 +434,7 @@ pub(super) fn discover() -> Option<AdlBundle> {
         "vendor initialized",
     );
 
+    let windows_adapters = windows_usage::adapter_ids();
     let entries: Vec<(DeviceState, crate::domain::gpu::GpuInfo)> = adapters
         .into_iter()
         .enumerate()
@@ -436,9 +444,17 @@ pub(super) fn discover() -> Option<AdlBundle> {
             // device entry retains only its adapter_index for
             // subsequent per-cycle queries.
             let info = build_initial_info(&session.adl, session.context, &adapter, idx);
+            let mut matches = windows_adapters
+                .iter()
+                .filter(|(pci, _)| Some(*pci) == adapter.pci);
+            let windows_luid = matches
+                .next()
+                .filter(|_| matches.next().is_none())
+                .map(|(_, luid)| *luid);
             (
                 DeviceState {
                     adapter_index: adapter.adapter_index,
+                    windows_luid,
                     power: query_power_references(
                         session.adl.sensor_limits,
                         session.context,
@@ -459,6 +475,7 @@ pub(super) fn discover() -> Option<AdlBundle> {
 /// are unused.
 struct AdapterMeta {
     adapter_index: i32,
+    pci: Option<windows_usage::PciAddress>,
     name: String,
     /// `AdapterInfo::str_udid` — ADL's per-device "Unique Device
     /// IDentifier", a stable string identifier intended to survive
@@ -501,6 +518,16 @@ fn enumerate_adapters(adl: &AdlFunctions, ctx: *mut c_void) -> Option<Vec<Adapte
         }
         out.push(AdapterMeta {
             adapter_index: info.i_adapter_index,
+            pci: match (
+                info.i_bus_number,
+                info.i_device_number,
+                info.i_function_number,
+            ) {
+                (bus, device, function) if bus >= 0 && device >= 0 && function >= 0 => {
+                    Some((bus as u32, device as u32, function as u32))
+                }
+                _ => None,
+            },
             name: string_from_buf(&info.str_adapter_name),
             udid: string_from_buf(&info.str_udid),
         });
@@ -590,6 +617,34 @@ fn query_power_references(
 mod tests {
     use super::*;
     use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    #[ignore = "requires an AMD GPU and live Windows GPU engine counters"]
+    fn live_amd_usage_matches_windows_adapter() {
+        let mut bundle = discover().expect("AMD adapters");
+        let mut sampler = windows_usage::EngineUsage::default();
+        for _ in 0..3 {
+            let _ = sampler.sample();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let values = sampler.sample();
+            for (device, info) in &mut bundle.entries {
+                let luid = device
+                    .windows_luid
+                    .expect("AMD adapter mapped by PCI address");
+                let windows = values
+                    .get(&luid)
+                    .copied()
+                    .expect("counter for this adapter");
+                let mut status = CollectStatus::Ok;
+                collect(&bundle.session, device, info, &mut status, None);
+                let driver = info.gpu_percent.utilization.back().copied();
+                collect(&bundle.session, device, info, &mut status, Some(windows));
+                assert_eq!(info.gpu_percent.utilization.back(), Some(&windows));
+                println!("{}: ADL {driver:?}, Windows {windows}%", info.name);
+            }
+        }
+    }
+
     unsafe extern "C" fn fake_clock(
         context: *mut c_void,
         adapter: i32,

@@ -31,6 +31,7 @@
 mod amd;
 mod intel;
 mod nvidia;
+mod windows_usage;
 
 use crate::collect::{CollectStatus, Collector};
 
@@ -103,6 +104,7 @@ pub(crate) struct GpuCollector {
     nvapi: Option<nvidia::NvApiSession>,
     adl: Option<amd::AdlSession>,
     igcl: Option<intel::IgclSession>,
+    amd_usage: windows_usage::EngineUsage,
 
     /// Worst per-device status this cycle, reset to `Ok` at the
     /// start of every `collect()` call.
@@ -165,6 +167,7 @@ impl GpuCollector {
             nvapi,
             adl,
             igcl,
+            amd_usage: windows_usage::EngineUsage::default(),
             status: CollectStatus::Ok,
         }
     }
@@ -175,6 +178,7 @@ impl Collector for GpuCollector {
 
     fn collect(&mut self) {
         self.status = CollectStatus::Ok;
+        let amd_usage = self.adl.as_ref().map(|_| self.amd_usage.sample());
         for entry in &mut self.devices {
             entry.status = CollectStatus::Ok;
             match &mut entry.device {
@@ -195,6 +199,8 @@ impl Collector for GpuCollector {
                     d,
                     &mut entry.info,
                     &mut entry.status,
+                    d.windows_luid
+                        .and_then(|luid| amd_usage.as_ref()?.get(&luid).copied()),
                 ),
                 GpuDevice::Intel(d) => intel::collect(
                     self.igcl.as_ref().expect(
