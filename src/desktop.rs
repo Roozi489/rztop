@@ -1816,6 +1816,17 @@ fn column_edges(right: f32, columns: &[Column], cw: f32) -> Vec<f32> {
 
 type Cell = (String, Color32);
 
+#[derive(Clone, Copy, Default)]
+struct TableScroll {
+    below_top: bool,
+    reset: bool,
+}
+
+/// The layer separates the Settings preview from the live ranking.
+fn ranking_table_id(ranking: Ranking, layer: egui::LayerId) -> egui::Id {
+    egui::Id::new(("process-table", ranking, layer))
+}
+
 /// Program column plus fixed-width value columns; only visible rows are
 /// built. Returns the row the user clicked, if any. `id` must differ between
 /// tables: rows and scroll state are keyed by it.
@@ -1836,41 +1847,59 @@ fn table(
         _ => right,
     };
     let mut clicked = None;
-    egui::ScrollArea::vertical()
-        .id_salt(id)
-        .auto_shrink(false)
-        .show_rows(ui, ROW, rows, |ui, range| {
-            for index in range {
-                let line = row(ui);
-                let response = ui
-                    .interact(line, id.with(index), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if response.hovered() {
-                    ui.painter().rect_filled(
-                        line.expand2(vec2(4.0, 0.0)),
-                        CornerRadius::same(2),
-                        mix(look.bg, look.fg, 0.08),
-                    );
-                }
-                if response.clicked() {
-                    clicked = Some(index);
-                }
-                let (name, values) = cell(index);
-                let painter = ui.painter();
-                let cy = line.center().y;
-                let chars = ((name_right - line.left()) / cw).max(1.0) as usize;
-                painter.text(
-                    line.left_center(),
-                    Align2::LEFT_CENTER,
-                    crate::tools::ljust(&name, chars, true),
-                    mono(),
-                    look.fg,
+    let state_id = id.with("scroll");
+    let scroll: TableScroll = ui
+        .data_mut(|data| data.remove_temp(state_id))
+        .unwrap_or_default();
+    let mut area = egui::ScrollArea::vertical().id_salt(id).auto_shrink(false);
+    if scroll.reset {
+        area = area.vertical_scroll_offset(0.0);
+    }
+    let output = area.show_rows(ui, ROW, rows, |ui, range| {
+        for index in range {
+            let line = row(ui);
+            let response = ui
+                .interact(line, id.with(index), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.hovered() {
+                ui.painter().rect_filled(
+                    line.expand2(vec2(4.0, 0.0)),
+                    CornerRadius::same(2),
+                    mix(look.bg, look.fg, 0.08),
                 );
-                for ((value, color), &edge) in values.into_iter().zip(&edges) {
-                    painter.text(pos2(edge, cy), Align2::RIGHT_CENTER, value, mono(), color);
-                }
             }
-        });
+            if response.clicked() {
+                clicked = Some(index);
+            }
+            let (name, values) = cell(index);
+            let painter = ui.painter();
+            let cy = line.center().y;
+            let chars = ((name_right - line.left()) / cw).max(1.0) as usize;
+            painter.text(
+                line.left_center(),
+                Align2::LEFT_CENTER,
+                crate::tools::ljust(&name, chars, true),
+                mono(),
+                look.fg,
+            );
+            for ((value, color), &edge) in values.into_iter().zip(&edges) {
+                painter.text(pos2(edge, cy), Align2::RIGHT_CENTER, value, mono(), color);
+            }
+        }
+    });
+    let below_top = output.state.offset.y > 0.5;
+    ui.data_mut(|data| {
+        data.insert_temp(
+            state_id,
+            TableScroll {
+                below_top,
+                reset: false,
+            },
+        )
+    });
+    if scroll.below_top != below_top {
+        ui.ctx().request_repaint();
+    }
     clicked
 }
 
@@ -1966,9 +1995,7 @@ fn ranking_panel(
             .map_or_else(|| "N/A".to_owned(), |v| look.bytes(v))
     };
     let columns = ranking_columns(ranking, sorts);
-    // Keyed by ranking and layer, so the Settings preview's table does not
-    // share rows with the panel.
-    let id = egui::Id::new(("process-table", ranking, ui.layer_id()));
+    let id = ranking_table_id(ranking, ui.layer_id());
     let clicked = table(ui, id, look, &columns, list.len(), |i| {
         let p = list[i];
         let values = match ranking {
@@ -2018,7 +2045,8 @@ fn ranking_panel(
 }
 
 /// Value columns of a ranking; the sorted one carries ▼. Memory's RAM /
-/// Commit and all I/O columns are clickable to change the sort.
+/// Commit and all I/O columns are clickable to change the sort. CPU% is
+/// clickable to return to the top.
 fn ranking_columns(ranking: Ranking, sorts: &Sorts) -> Vec<Column> {
     let arrow =
         |on: bool, with: &'static str, without: &'static str| if on { with } else { without };
@@ -2045,6 +2073,7 @@ fn ranking_columns(ranking: Ranking, sorts: &Sorts) -> Vec<Column> {
         ],
     };
     match ranking {
+        Ranking::Cpu => columns[0].clickable = true,
         Ranking::Mem => columns[1..].iter_mut().for_each(|c| c.clickable = true),
         Ranking::Io => columns.iter_mut().for_each(|c| c.clickable = true),
         _ => {}
@@ -2096,6 +2125,10 @@ impl Panels<'_> {
         let edges = column_edges(tab.right() - 8.0, &columns, cw);
         let cy = tab.center().y;
         let ctx = &response.ctx;
+        let state_id = ranking_table_id(ranking, response.layer_id).with("scroll");
+        let scroll = ctx
+            .data(|data| data.get_temp::<TableScroll>(state_id))
+            .unwrap_or_default();
         let (click, hover) = ctx.input(|i| {
             (
                 i.pointer
@@ -2106,10 +2139,15 @@ impl Panels<'_> {
             )
         });
         for (i, (column, &edge)) in columns.iter().zip(&edges).enumerate() {
+            let header = if ranking == Ranking::Cpu && i == 0 && scroll.below_top {
+                "↑ CPU%▼"
+            } else {
+                column.header
+            };
             painter.text(
                 pos2(edge, cy),
                 Align2::RIGHT_CENTER,
-                column.header,
+                header,
                 mono(),
                 look.fg,
             );
@@ -2123,6 +2161,15 @@ impl Panels<'_> {
                 }
                 if click.is_some_and(|p| rect.contains(p)) {
                     sort_by_column(ranking, self.sorts, i);
+                    ctx.data_mut(|data| {
+                        data.insert_temp(
+                            state_id,
+                            TableScroll {
+                                reset: true,
+                                ..scroll
+                            },
+                        )
+                    });
                     ctx.request_repaint();
                 }
             }
@@ -2532,6 +2579,113 @@ pub fn run_desktop() -> eframe::Result {
 mod tests {
     use super::*;
     use egui::{Event, PointerButton, Pos2, Rect};
+
+    #[test]
+    fn cpu_ranking_heading_returns_scrolled_table_to_the_leaders() {
+        let ctx = egui::Context::default();
+        let look = Look::new(&Config::new());
+        let mut dock = DockState::new(vec![Panel::CpuProcs]);
+        let sample = Arc::new(Sample {
+            cpu: CpuInfo::default(),
+            mem: MemInfo::default(),
+            gpus: vec![],
+            disks: vec![],
+            nets: vec![],
+            procs: (1..=100)
+                .map(|pid| ProcInfo {
+                    pid,
+                    name: format!("process-{pid}"),
+                    cpu_p: if pid == 1 { 12.0 } else { 0.0 },
+                    ..Default::default()
+                })
+                .collect(),
+        });
+        let mut table_id = None;
+        let mut heading = Pos2::ZERO;
+        let mut body = Pos2::ZERO;
+        let mut frame = |events| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540.0, 180.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        table_id =
+                            Some(ranking_table_id(Ranking::Cpu, ui.layer_id()).with("scroll"));
+                        let mut panels = Panels {
+                            captions: Vec::new(),
+                            sample: Some(sample.clone()),
+                            status: None,
+                            gpu: &mut 0,
+                            net: &mut NetView {
+                                selected: String::new(),
+                                auto: true,
+                                sync: false,
+                            },
+                            sorts: &mut Sorts {
+                                mem_ram: false,
+                                io: IoSort::Total,
+                                filter: String::new(),
+                            },
+                            look: &look,
+                            fits: &mut [Fit::default(); 10],
+                            dragged: &mut None,
+                            open_proc: &mut None,
+                        };
+                        show_dock(ui, &mut dock, &mut panels);
+                        let tab = panels.captions[0].1;
+                        let cw = char_width(ui);
+                        let edge = column_edges(
+                            tab.right() - 8.0,
+                            &ranking_columns(Ranking::Cpu, panels.sorts),
+                            cw,
+                        )[0];
+                        heading = pos2(edge - 2.0 * cw, tab.center().y);
+                        body = tab.center() + vec2(0.0, 45.0);
+                    });
+                },
+            );
+            let texts = output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let scroll = ctx
+                .data(|d| d.get_temp::<TableScroll>(table_id.unwrap()))
+                .unwrap();
+            (texts, scroll.below_top, heading, body)
+        };
+        let (_, _, heading, body) = frame(vec![]);
+        let (_, scrolled, _, _) = frame(vec![
+            Event::PointerMoved(body),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -520.0),
+                modifiers: Default::default(),
+            },
+        ]);
+        assert!(scrolled);
+        let (texts, _, _, _) = frame(vec![]);
+        assert!(texts.iter().any(|s| s == "↑ CPU%▼"));
+        assert!(!texts.iter().any(|s| s.starts_with("process-1 ")));
+        let button = |pressed| Event::PointerButton {
+            pos: heading,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![Event::PointerMoved(heading), button(true)]);
+        frame(vec![button(false)]);
+        let (texts, scrolled, _, _) = frame(vec![]);
+        assert!(!scrolled, "heading {heading:?} body {body:?}");
+        assert!(texts.iter().any(|s| s == "CPU%▼"));
+        assert!(texts.iter().any(|s| s.starts_with("process-1 ")));
+    }
 
     #[test]
     fn gradient_spans_theme_stops() {
